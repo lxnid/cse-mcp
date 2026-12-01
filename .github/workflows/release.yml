@@ -14,7 +14,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v6
 
       - name: Check the tag matches the project version
@@ -74,7 +74,7 @@ jobs:
       id-token: write # registry login via GitHub OIDC
       contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Wait until PyPI serves the new version
         run: |
