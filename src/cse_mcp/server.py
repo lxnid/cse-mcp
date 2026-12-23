@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from datetime import datetime, timedelta, timezone
+import re
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
@@ -30,6 +31,9 @@ Live data from the Colombo Stock Exchange (CSE), Sri Lanka, via the public cse.l
 - Symbols look like JKH.N0000 (N = voting, X = non-voting). Bare tickers like "JKH" are treated as JKH.N0000.
 - If you don't know a symbol, use list_stocks with a name fragment (e.g. "bank", "keells").
 - Start with get_market_overview for "how's the market?" questions.
+- For dividends use get_dividends (list/tracker), get_dividend_calendar (upcoming XD and payment dates)
+  or get_dividend_summary (one stock's history and yield). For one company's past announcements, or a
+  watchlist of companies, use search_announcements.
 - This is market data, not investment advice. Mention the data timestamp when it matters.
 """
 
@@ -545,18 +549,317 @@ def _announcement(r: dict[str, Any]) -> dict[str, Any]:
             "company": r.get("company") or r.get("name") or r.get("companyName"),
             "symbol": r.get("symbol"),
             "category": r.get("announcementCategory"),
-            "title": r.get("fileText") or r.get("title"),
+            "title": r.get("fileText") or r.get("title") or r.get("type"),
             "remarks": (r.get("remarks") or "").strip() or None,
             "record_date": r.get("recordDate"),
             "xd_date": r.get("xd"),
             "xr_date": r.get("xr"),
-            "payment_date": r.get("paymentDate"),
+            "payment_date": r.get("paymentDate") or r.get("payment"),
             "agm_date": r.get("agmDate"),
             "trading_commencement": r.get("tradingCommencement"),
             "trading_suspended": r.get("tradingSuspended"),
             "document_url": document_url(r.get("path")),
         }
     )
+
+
+# --------------------------------------------------------------------------- announcement search and dividends
+#
+# cse.lk's own announcement search (the "Announcement" tab on a company page) is
+# POST /api/smd with a JSON body, e.g. {"allCompanies": true, "allCategories": false,
+# "categories": ["CASH DIVIDEND"]}. It answers {"Announcement": {"CASH DIVIDEND": [...]}}.
+# Cash dividend rows are structured: votingDivPerShare, nonVotingDivPerShare, xd,
+# recordDate, payment, plus flags such as finalDividend / typeFirstInt.
+
+SMD_TTL = 15 * 60  # announcements change slowly; be gentle with cse.lk
+CATEGORIES_TTL = 24 * 60 * 60
+DIVIDEND_CATEGORIES = ["CASH DIVIDEND", "CASH DIVIDEND (DATES TO BE NOTIFIED)"]
+CATEGORY_ALIASES = {
+    "dividend": ["CASH DIVIDEND", "CASH DIVIDEND (DATES TO BE NOTIFIED)", "SCRIP DIVIDEND", "SCRIP DIVIDEND (DATES)"],
+    "agm": ["ANNUAL GENERAL MEETING - INITIAL", "ANNUAL GENERAL MEETING - APPROVED"],
+    "egm": ["EXTRAORDINARY GENERAL MEETING", "EXTRAORDINARY GENERAL MEETING (INITIAL)"],
+    "results": ["QUARTERLY FINANCIAL REPORT", "ANNUAL FINANCIAL REPORT"],
+    "directors": ["DEALINGS BY DIRECTORS", "APPOINTMENT OF DIRECTORS", "RESIGNATION OF DIRECTORS", "RETIREMENT OF A DIRECTOR"],
+}
+MONTHS = {m: i for i, m in enumerate(["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"], 1)}
+
+
+def _today() -> date:
+    return datetime.now(SL_TZ).date()
+
+
+def _day(value: Any) -> date | None:
+    """Parse the date formats cse.lk uses (epoch ms, 2026-04-02, 02 Apr 2026, 02.APR.2026, 02/04/2026)."""
+    if value in (None, "", 0):
+        return None
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value / 1000, SL_TZ).date()
+    text = str(value).strip()
+    if m := re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})", text):
+        y, mo, d = map(int, m.groups())
+    elif m := re.match(r"(\d{1,2})[\s.\-/]+([A-Za-z]{3})[A-Za-z]*[\s.\-/,]+(\d{4})", text):
+        d, mo, y = int(m[1]), MONTHS.get(m[2].upper()), int(m[3])
+    elif m := re.match(r"(\d{1,2})[./-](\d{1,2})[./-](\d{4})", text):
+        d, mo, y = map(int, m.groups())  # Sri Lanka writes day first
+    elif text.isdigit() and len(text) >= 12:
+        return _day(int(text))
+    else:
+        return None
+    try:
+        return date(y, mo, d) if mo else None
+    except ValueError:
+        return None
+
+
+def _iso(value: Any) -> str | None:
+    """A cse.lk date as YYYY-MM-DD, or the raw text if it can't be parsed."""
+    parsed = _day(value)
+    if parsed:
+        return parsed.isoformat()
+    return str(value).strip() or None if value not in (None, "") else None
+
+
+def _first(r: dict[str, Any], *keys: str) -> Any:
+    return next((r[k] for k in keys if r.get(k) not in (None, "")), None)
+
+
+def _ticker(symbol: Any) -> str:
+    """'JKH.N0000' / 'jkh' -> 'JKH' for matching rows that may carry either form."""
+    return str(symbol or "").strip().upper().split(".")[0]
+
+
+async def _smd(categories: list[str] | None) -> list[dict[str, Any]]:
+    """Run cse.lk's announcement search for all companies, flattened to one list of rows."""
+    body = {"allCompanies": True, "allCategories": not categories, "categories": categories or []}
+    data = await client.post_json("smd", body, cache_ttl=SMD_TTL)
+    groups = data.get("Announcement", data) if isinstance(data, dict) else data
+    if isinstance(groups, list):
+        return [r for r in groups if isinstance(r, dict)]
+    rows: list[dict[str, Any]] = []
+    for category, items in (groups or {}).items():
+        for r in items if isinstance(items, list) else []:
+            if isinstance(r, dict):
+                rows.append({"announcementCategory": category, **r})
+    return rows
+
+
+async def _announcement_categories() -> list[str]:
+    data = await client.get("smd/categories", cache_ttl=CATEGORIES_TTL)
+    return [c.strip() for c in data if isinstance(c, str)] if isinstance(data, list) else []
+
+
+async def _match_categories(wanted: list[str]) -> list[str]:
+    """Turn loose names ("dividend", "rights", "AGM") into cse.lk's exact category names."""
+    if not wanted:
+        return []
+    known = await _announcement_categories()
+    matched: list[str] = []
+    for w in wanted:
+        key = w.strip().upper()
+        hits = CATEGORY_ALIASES.get(key.lower()) or [c for c in known if c == key] or [c for c in known if key in c]
+        if not hits:
+            raise CSEError(f"Unknown announcement category '{w}'. cse.lk categories: {', '.join(known)}")
+        matched += [h for h in hits if h not in matched]
+    return matched
+
+
+def _dividend_type(r: dict[str, Any]) -> str | None:
+    flags = [
+        ("firstAndFinal", "first and final"),
+        ("finalDividend", "final"),
+        ("typeFirstInt", "1st interim"),
+        ("typeSecondInt", "2nd interim"),
+        ("typeThirdInt", "3rd interim"),
+        ("typeFourthInt", "4th interim"),
+    ]
+    for key, label in flags:
+        if r.get(key) in (True, 1, "1", "true", "Y", "y"):
+            return label
+    text = f"{r.get('remarks') or ''} {r.get('typeOfDividend') or ''} {r.get('title') or ''}".lower()
+    if re.search(r"first\s*(and|&)\s*final", text):
+        return "first and final"
+    if m := re.search(r"(first|second|third|fourth|1st|2nd|3rd|4th)\s+interim", text):
+        return {"first": "1st", "second": "2nd", "third": "3rd", "fourth": "4th"}.get(m[1], m[1]) + " interim"
+    if "interim" in text:
+        return "interim"
+    if "final" in text:
+        return "final"
+    return _first(r, "typeOfDividend", "dividendType")
+
+
+def _dividend(r: dict[str, Any], today: date) -> dict[str, Any]:
+    xd, record, pay = (_day(_first(r, *keys)) for keys in (("xd", "xdDate", "exDate"), ("recordDate", "record"), ("payment", "paymentDate", "dateOfPayment")))
+    if xd is None:
+        status = "dates_pending"
+    elif xd > today:
+        status = "upcoming"
+    elif pay is None or pay > today:
+        status = "awaiting_payment"
+    else:
+        status = "paid"
+    return _clean(
+        {
+            "symbol": r.get("symbol"),
+            "company": _first(r, "company", "name", "companyName"),
+            "dps_voting": _num(_float(_first(r, "votingDivPerShare", "votingDividendPerShare"))),
+            "dps_non_voting": _num(_float(_first(r, "nonVotingDivPerShare", "nonVotingDividendPerShare"))),
+            "type": _dividend_type(r),
+            "financial_year": _iso(_first(r, "financialYear", "finYear", "financialYearEnd")),
+            "status": status,
+            "announced": _iso(_first(r, "dateOfAnnouncement", "createdDate", "announcementDate")),
+            "xd_date": xd.isoformat() if xd else None,
+            "record_date": record.isoformat() if record else None,
+            "payment_date": pay.isoformat() if pay else None,
+            "agm_date": _iso(_first(r, "agmDate", "agm")),
+            "remarks": (str(r.get("remarks") or "").strip() or None),
+            "document_url": document_url(r.get("path")),
+        }
+    )
+
+
+def _float(value: Any) -> float | None:
+    """'Rs. 8.00' / '8' / 8 -> 8.0 (dividend amounts sometimes arrive as text)."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    m = re.search(r"\d+(?:\.\d+)?", str(value or "").replace(",", ""))
+    return float(m[0]) if m else None
+
+
+async def _dividends() -> list[dict[str, Any]]:
+    today = _today()
+    rows = [_dividend(r, today) for r in await _smd(DIVIDEND_CATEGORIES)]
+    seen: set[tuple] = set()
+    unique = []
+    for d in rows:  # the same dividend can be announced twice (dates to be notified, then dates)
+        key = (_ticker(d.get("symbol")), d.get("dps_voting"), d.get("xd_date") or d.get("announced"))
+        if key not in seen:
+            seen.add(key)
+            unique.append(d)
+    return unique
+
+
+def _sort_key(d: dict[str, Any]) -> str:
+    return d.get("xd_date") or d.get("announced") or ""
+
+
+@cse_tool("Dividend tracker")
+async def get_dividends(
+    symbol: str = "",
+    status: Literal["all", "upcoming", "awaiting_payment", "paid", "dates_pending"] = "all",
+    days_back: int = 365,
+    limit: int = 25,
+) -> dict[str, Any]:
+    """Cash dividends announced on the CSE, newest first, straight from cse.lk's
+    announcement search. Each row has the dividend per share (voting and
+    non-voting), type (interim/final), XD, record and payment dates, and a status:
+    - upcoming: XD date is still ahead (buy before it to get the dividend)
+    - awaiting_payment: past XD, not yet paid
+    - paid, or dates_pending (declared, dates not yet notified)
+
+    Give `symbol` (e.g. "COMB") for one company, or leave it empty for the whole
+    market. `days_back` limits how far back to look (by XD or announcement date)."""
+    rows = await _dividends()
+    if symbol.strip():
+        wanted = _ticker(symbol)
+        rows = [d for d in rows if _ticker(d.get("symbol")) == wanted]
+    if status != "all":
+        rows = [d for d in rows if d["status"] == status]
+    if days_back > 0:
+        cutoff = (_today() - timedelta(days=days_back)).isoformat()
+        rows = [d for d in rows if d["status"] in ("upcoming", "dates_pending") or _sort_key(d) >= cutoff]
+    rows.sort(key=_sort_key, reverse=True)
+    return {"as_of": _today().isoformat(), "matches": len(rows), "dividends": rows[: max(limit, 1)]}
+
+
+@cse_tool("Dividend calendar")
+async def get_dividend_calendar(days_ahead: int = 30) -> dict[str, Any]:
+    """Upcoming dividend dates across the whole CSE for the next `days_ahead`
+    days, in date order: which stocks go ex-dividend (XD), and which dividends
+    get paid, on each day. Good for "what goes XD this week?"."""
+    today = _today()
+    end = today + timedelta(days=max(days_ahead, 1))
+    events = []
+    for d in await _dividends():
+        for field, event in (("xd_date", "xd"), ("payment_date", "payment")):
+            day = d.get(field)
+            if day and today.isoformat() <= day <= end.isoformat():
+                events.append(_clean({"date": day, "event": event, "symbol": d.get("symbol"), "company": d.get("company"), "dps_voting": d.get("dps_voting"), "dps_non_voting": d.get("dps_non_voting"), "type": d.get("type")}))
+    events.sort(key=lambda e: (e["date"], e["event"] != "xd", e.get("symbol") or ""))
+    return {"from": today.isoformat(), "to": end.isoformat(), "events": events}
+
+
+@cse_tool("Dividend summary for a stock")
+async def get_dividend_summary(symbol: str) -> dict[str, Any]:
+    """One stock's dividend picture: every cash dividend cse.lk lists for it,
+    dividends per share that went ex-dividend in the last 12 months, the
+    trailing dividend yield at today's price, the next XD/payment if one is
+    announced, and the months it usually goes XD. `symbol` like "COMB" or
+    "COMB.X0000" (non-voting shares use the non-voting dividend)."""
+    sym = normalize_symbol(symbol)
+    non_voting = sym.endswith(".X0000")
+    info = (await _company(sym)).get("reqSymbolInfo") or {}
+    price = info.get("lastTradedPrice") or info.get("closingPrice") or info.get("previousClose")
+    history = [d for d in await _dividends() if _ticker(d.get("symbol")) == _ticker(sym)]
+    history.sort(key=_sort_key, reverse=True)
+
+    def dps(d: dict[str, Any]) -> float:
+        return (d.get("dps_non_voting") if non_voting else None) or d.get("dps_voting") or 0
+
+    today = _today()
+    year_ago = (today - timedelta(days=365)).isoformat()
+    trailing = [d for d in history if d.get("xd_date") and year_ago < d["xd_date"] <= today.isoformat()]
+    trailing_dps = sum(dps(d) for d in trailing)
+    upcoming = [d for d in history if d["status"] in ("upcoming", "awaiting_payment", "dates_pending")]
+    months = sorted({int(d["xd_date"][5:7]) for d in history if d.get("xd_date")})
+    return _clean(
+        {
+            "symbol": sym,
+            "name": info.get("name"),
+            "price": price,
+            "trailing_12m_dps": _num(trailing_dps) if trailing else 0,
+            "trailing_12m_yield_pct": _num(trailing_dps / price * 100) if trailing and price else None,
+            "dividends_last_12m": len(trailing),
+            "next": upcoming[-1] if upcoming else None,
+            "usual_xd_months": [date(2000, m, 1).strftime("%b") for m in months] or None,
+            "history": history,
+            "note": "Yield is trailing (past 12 months of XD dates) at the last traded price, before 15% withholding tax.",
+        }
+    )
+
+
+@cse_tool("Search announcements")
+async def search_announcements(
+    symbols: list[str] | None = None,
+    categories: list[str] | None = None,
+    days: int = 30,
+    query: str = "",
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Search cse.lk's full announcement archive (the same search as the
+    "Announcement" tab on a company page). Use it to track a watchlist or dig
+    into one company's history, e.g. symbols=["COMB", "HNB"], days=7.
+
+    - `symbols`: tickers to keep (empty = all companies)
+    - `categories`: loose names matched to cse.lk's categories, e.g. "dividend",
+      "rights issue", "agm", "egm", "results", "directors", "dealings by directors",
+      "corporate disclosure", "trading halted" (empty = every category)
+    - `days`: only announcements from the last N days (0 = no limit)
+    - `query`: extra text filter on company, title or remarks"""
+    matched = await _match_categories(categories or [])
+    rows = await _smd(matched)
+    items = [_announcement(r) for r in rows]
+
+    if symbols:
+        wanted = {_ticker(s) for s in symbols if s.strip()}
+        items = [i for i in items if _ticker(i.get("symbol")) in wanted]
+    if days > 0:
+        cutoff = _today() - timedelta(days=days)
+        items = [i for i in items if (_day(i.get("date")) or date.min) >= cutoff]
+    q = query.strip().lower()
+    if q:
+        items = [i for i in items if any(q in str(v).lower() for v in i.values())]
+    items.sort(key=lambda i: (_day(i.get("date")) or date.min), reverse=True)
+    return {"categories": matched or "all", "matches": len(items), "announcements": items[: max(limit, 1)]}
 
 
 # --------------------------------------------------------------------------- entry point

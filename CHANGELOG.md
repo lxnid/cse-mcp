@@ -2,6 +2,12 @@
 
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+- Dividend tracker: `get_dividends` (per-share amount, interim/final, XD/record/payment dates, status), `get_dividend_calendar` (upcoming XD and payment days) and `get_dividend_summary` (history, trailing 12-month dividends and yield).
+- `search_announcements`: cse.lk's full announcement search, filtered by company or watchlist, loose category names ("dividend", "agm", "rights") and date range.
+- Client: JSON POST and GET support, with a per-call cache time (15 minutes for the announcement search).
+
 ## [0.1.0] - 2026-11-10
 
 First public release.

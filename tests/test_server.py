@@ -6,6 +6,7 @@ Run the optional live check against the real API with:  uv run pytest -m live
 from __future__ import annotations
 
 import json
+from datetime import date
 
 import httpx
 import pytest
@@ -60,8 +61,49 @@ FAKE_API = {
 }
 
 
+# cse.lk's announcement search (/api/smd). Shapes follow the dividend panel on
+# cse.lk company pages: per-share amounts, type flags, XD / record / payment dates.
+SMD_CATEGORIES = ["ANNUAL GENERAL MEETING - INITIAL", "CASH DIVIDEND", "CASH DIVIDEND (DATES TO BE NOTIFIED)", "RIGHTS ISSUE", "SCRIP DIVIDEND"]
+SMD_ROWS = {
+    "CASH DIVIDEND": [
+        {"symbol": "COMB.N0000", "company": "COMMERCIAL BANK OF CEYLON PLC", "votingDivPerShare": 8.0, "nonVotingDivPerShare": 8.0,
+         "firstAndFinal": True, "xd": "02 Apr 2026", "recordDate": "06 Apr 2026", "payment": "24 Apr 2026", "dateOfAnnouncement": "26 Feb 2026"},
+        {"symbol": "COMB.N0000", "company": "COMMERCIAL BANK OF CEYLON PLC", "votingDivPerShare": "2.50", "nonVotingDivPerShare": "2.50",
+         "typeFirstInt": True, "xd": "2025-11-20", "payment": "2025-12-05", "dateOfAnnouncement": "2025-11-06"},
+        {"symbol": "HNB.N0000", "company": "HATTON NATIONAL BANK PLC", "votingDivPerShare": 5.0, "remarks": "Second Interim Dividend",
+         "xd": "30.DEC.2026", "recordDate": "31.DEC.2026", "payment": "12.JAN.2027", "dateOfAnnouncement": "18 Dec 2026"},
+        {"symbol": "JKH.N0000", "company": "JOHN KEELLS HOLDINGS PLC", "votingDivPerShare": 0.5,
+         "xd": "15 Dec 2026", "payment": "08 Jan 2027", "dateOfAnnouncement": "01 Dec 2026"},
+    ],
+    "CASH DIVIDEND (DATES TO BE NOTIFIED)": [
+        {"symbol": "DIAL.N0000", "company": "DIALOG AXIATA PLC", "votingDivPerShare": 1.2, "dateOfAnnouncement": "20 Dec 2026"},
+    ],
+    "RIGHTS ISSUE": [
+        {"symbol": "GFCP.N0000", "company": "GALLE FACE CAPITAL PARTNERS PLC", "dateOfAnnouncement": "22 Dec 2026", "remarks": "Rights issue 1 for 4"},
+    ],
+    "ANNUAL GENERAL MEETING - INITIAL": [
+        {"symbol": "COMB.N0000", "company": "COMMERCIAL BANK OF CEYLON PLC", "dateOfAnnouncement": "30 Oct 2026", "agmDate": "31 Mar 2027"},
+        {"symbol": "COMB.N0000", "company": "COMMERCIAL BANK OF CEYLON PLC", "dateOfAnnouncement": "10 Mar 2026"},
+    ],
+}
+SMD_REQUESTS: list[dict] = []
+
+
+def fake_smd(request: httpx.Request) -> httpx.Response:
+    body = json.loads(request.content)
+    SMD_REQUESTS.append(body)
+    if not body.get("allCompanies"):
+        return httpx.Response(400, json={"apierror": {"message": "Company error"}})
+    wanted = SMD_ROWS if body["allCategories"] else {c: SMD_ROWS.get(c, []) for c in body["categories"]}
+    return httpx.Response(200, json={"Announcement": wanted})
+
+
 def fake_cse(request: httpx.Request) -> httpx.Response:
     endpoint = request.url.path.rsplit("/", 1)[-1]
+    if request.url.path.endswith("/smd/categories"):
+        return httpx.Response(200, json=SMD_CATEGORIES) if request.method == "GET" else httpx.Response(405)
+    if endpoint == "smd":
+        return fake_smd(request)
     form = dict(httpx.QueryParams(request.content.decode()))
     if endpoint == "companyInfoSummery" and form.get("symbol") != "JKH.N0000":
         return httpx.Response(404)
@@ -75,6 +117,7 @@ def fake_cse(request: httpx.Request) -> httpx.Response:
 @pytest.fixture(autouse=True)
 def offline_client(monkeypatch):
     monkeypatch.setattr(server, "client", CSEClient(transport=httpx.MockTransport(fake_cse)))
+    monkeypatch.setattr(server, "_today", lambda: date(2026, 12, 23))
 
 
 # ---------------------------------------------------------------- helpers
@@ -178,8 +221,80 @@ async def test_all_tools_registered():
     assert names == {
         "get_market_overview", "get_top_movers", "list_stocks", "get_sector_indices",
         "get_market_daily_summary", "get_stock", "get_price_history", "get_trades_by_price",
-        "get_index_history", "get_announcements",
+        "get_index_history", "get_announcements", "get_dividends", "get_dividend_calendar",
+        "get_dividend_summary", "search_announcements",
     }
+
+
+# ---------------------------------------------------------------- dividends and announcement search
+
+
+def test_day_parses_cse_date_formats():
+    assert server._day("02 Apr 2026") == date(2026, 4, 2)
+    assert server._day("30.DEC.2026") == date(2026, 12, 30)
+    assert server._day("2025-11-20") == date(2025, 11, 20)
+    assert server._day("06/04/2026") == date(2026, 4, 6)  # day first
+    assert server._day(1794283200000) == date(2026, 11, 10)
+    assert server._day("TBA") is None and server._day(None) is None
+
+
+async def test_dividends_market_wide():
+    result = await server.get_dividends()
+    assert SMD_REQUESTS[-1] == {"allCompanies": True, "allCategories": False, "categories": server.DIVIDEND_CATEGORIES}
+    by_symbol = {(d["symbol"], d.get("xd_date")): d for d in result["dividends"]}
+    hnb = by_symbol[("HNB.N0000", "2026-12-30")]
+    assert hnb["status"] == "upcoming" and hnb["type"] == "2nd interim" and hnb["payment_date"] == "2027-01-12"
+    assert by_symbol[("JKH.N0000", "2026-12-15")]["status"] == "awaiting_payment"
+    assert by_symbol[("DIAL.N0000", None)]["status"] == "dates_pending"
+    assert by_symbol[("COMB.N0000", "2026-04-02")]["status"] == "paid"
+    assert all(d["symbol"] != "GFCP.N0000" for d in result["dividends"])  # rights issue isn't a dividend
+
+
+async def test_dividends_filters():
+    comb = await server.get_dividends("comb", days_back=0)
+    assert [d["xd_date"] for d in comb["dividends"]] == ["2026-04-02", "2025-11-20"]
+    assert comb["dividends"][1]["dps_voting"] == 2.5 and comb["dividends"][1]["type"] == "1st interim"
+    upcoming = await server.get_dividends(status="upcoming")
+    assert [d["symbol"] for d in upcoming["dividends"]] == ["HNB.N0000"]
+    recent = await server.get_dividends("COMB", days_back=200)
+    assert recent["matches"] == 0
+
+
+async def test_dividend_calendar():
+    result = await server.get_dividend_calendar(days_ahead=30)
+    assert [(e["date"], e["event"], e["symbol"]) for e in result["events"]] == [
+        ("2026-12-30", "xd", "HNB.N0000"),
+        ("2027-01-08", "payment", "JKH.N0000"),
+        ("2027-01-12", "payment", "HNB.N0000"),
+    ]
+
+
+async def test_dividend_summary_yield():
+    result = await server.get_dividend_summary("JKH")
+    assert result["trailing_12m_dps"] == 0.5
+    assert result["trailing_12m_yield_pct"] == round(0.5 / 19.7 * 100, 2)
+    assert result["next"]["status"] == "awaiting_payment"
+    assert result["usual_xd_months"] == ["Dec"]
+
+
+async def test_search_announcements_watchlist_and_categories():
+    result = await server.search_announcements(symbols=["COMB.N0000"], categories=["agm"], days=90)
+    assert SMD_REQUESTS[-1]["categories"] == ["ANNUAL GENERAL MEETING - INITIAL", "ANNUAL GENERAL MEETING - APPROVED"]
+    assert result["matches"] == 1
+    assert result["announcements"][0]["agm_date"] == "31 Mar 2027"
+
+    rights = await server.search_announcements(categories=["rights"])
+    assert rights["categories"] == ["RIGHTS ISSUE"] and rights["matches"] == 1
+
+    everything = await server.search_announcements(days=0)
+    assert SMD_REQUESTS[-1]["allCategories"] is True
+    assert everything["matches"] == sum(len(v) for v in SMD_ROWS.values())
+    assert everything["announcements"][0]["company"] == "GALLE FACE CAPITAL PARTNERS PLC"  # newest first
+
+
+async def test_search_announcements_unknown_category():
+    with pytest.raises(CSEError, match="cse.lk categories"):
+        await server.search_announcements(categories=["moon landing"])
 
 
 # ---------------------------------------------------------------- live (opt-in)
@@ -192,3 +307,18 @@ async def test_live_api(monkeypatch):
     assert overview["aspi"]["value"] > 0
     stock = await server.get_stock("JKH")
     assert stock["name"] == "JOHN KEELLS HOLDINGS PLC"
+
+
+@pytest.mark.live
+async def test_live_dividends_and_search(monkeypatch):
+    """Checks the /api/smd shapes this server relies on (run before releasing)."""
+    monkeypatch.setattr(server, "client", CSEClient())
+    assert "CASH DIVIDEND" in await server._announcement_categories()
+    dividends = (await server.get_dividends(days_back=0, limit=500))["dividends"]
+    assert dividends, "no cash dividends returned"
+    assert any(d.get("dps_voting") for d in dividends), "dividend per share field not found"
+    assert any(d.get("xd_date") for d in dividends), "XD date field not found or not parsed"
+    comb = await server.get_dividend_summary("COMB")
+    assert comb["history"], "COMB has paid cash dividends for years"
+    found = await server.search_announcements(symbols=["COMB"], days=0)
+    assert found["matches"] > 0

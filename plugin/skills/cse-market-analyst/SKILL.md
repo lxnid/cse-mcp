@@ -35,5 +35,14 @@ Use the `cse` MCP tools to answer with live data, then explain it clearly.
 - Use `list_stocks` with a query (for example "bank") sorted by `market_cap` or `change_pct`.
 - Use `get_index_history` for the matching sector index (by name, such as "Banks") over the same period.
 
+**Dividends** ("what's paying soon?", "is COMB a good dividend stock?")
+- `get_dividend_calendar` for what goes XD or pays in the next weeks.
+- `get_dividend_summary` for one stock: history, trailing yield, usual XD months, next dividend.
+- `get_dividends` with `status="upcoming"` for every announced dividend whose XD date is still ahead.
+- Remind the user that buying on or after the XD date doesn't get the dividend, the price usually drops by about the dividend on XD, and Sri Lanka withholds 15% tax.
+
+**Watchlist news** ("anything new from COMB, HNB, JKH this week?")
+- `search_announcements` with `symbols` and `days`, and `categories` if they only want, say, results or dividends.
+
 **Results season**
 - Use `get_announcements` with `financial`. Each item has a `document_url` PDF link the user can open.
