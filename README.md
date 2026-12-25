@@ -86,7 +86,11 @@ Not yet. Web and mobile apps can only reach servers hosted on the internet, and 
 | `get_sector_indices` | Every S&P/CSE sector index, best to worst |
 | `get_index_history` | ASPI / S&P SL20 / any sector index over time |
 | `get_market_daily_summary` | Foreign vs local buying (net foreign flow), market P/E, P/BV, dividend yield |
-| `get_announcements` | Dividends, financial statements (PDF links), circulars, non-compliance notices… |
+| `get_announcements` | Latest dividends, financial statements (PDF links), circulars, non-compliance notices… |
+| `search_announcements` | Search CSE's full announcement archive by company (or a watchlist), category and date range |
+| `get_dividends` | 💰 Dividend tracker: per-share amount, interim/final, XD, record and payment dates, and status (upcoming, awaiting payment, paid) |
+| `get_dividend_calendar` | Which stocks go ex-dividend, or pay out, on each of the next N days |
+| `get_dividend_summary` | One stock's dividend history, last 12 months' dividends per share and trailing yield at today's price |
 
 All tools are **read-only**. They can't place trades or change anything.
 
@@ -97,6 +101,9 @@ All tools are **read-only**. They can't place trades or change anything.
 - *"How has HNB done over the past year vs the Banks index?"*
 - *"Any new quarterly results out today? Summarise the ones from plantations."*
 - *"Where did most of JKH's volume trade today?"*
+- *"What goes XD in the next two weeks, and how much does each pay?"*
+- *"What's COMB's dividend yield, and when does it usually pay?"*
+- *"Any announcements from COMB, HNB or JKH in the last 7 days?"*
 
 > 💡 Tickers are forgiving: `jkh`, `JKH` and `JKH.N0000` all work. Non-voting shares use `X0000` (e.g. `JKH.X0000`).
 
@@ -109,13 +116,14 @@ All tools are **read-only**. They can't place trades or change anything.
                    │
                    └─ tidies the JSON: readable names, rounded numbers,
                       Sri Lanka time, 15-min bars, PDF links, 30s cache
+                      (15 min for the announcement search)
 ```
 
 - `src/cse_mcp/client.py`: talks to cse.lk (timeouts, errors, a 30-second cache)
 - `src/cse_mcp/server.py`: the MCP tools (one function each, easy to read)
 - `tests/`: offline tests with fake API responses, plus an opt-in live test
 
-Endpoint reference: the community [CSE API documentation](https://gh0sth4cker.github.io/Colombo-Stock-Exchange-CSE-API-Documentation/).
+Endpoint reference: the community [CSE API documentation](https://gh0sth4cker.github.io/Colombo-Stock-Exchange-CSE-API-Documentation/). The dividend and search tools use the endpoints behind cse.lk's own pages: the announcement search (`POST /api/smd`, a JSON body with categories and a `fromDate`/`toDate` range; categories from `GET /api/smd/categories`) and a company page's Announcement tab (`POST /api/getAnnouncementByCompany` with `symbol`, `fromDate`, `toDate`).
 
 ---
 
