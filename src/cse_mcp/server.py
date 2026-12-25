@@ -555,7 +555,7 @@ def _announcement(r: dict[str, Any]) -> dict[str, Any]:
             "xd_date": r.get("xd"),
             "xr_date": r.get("xr"),
             "payment_date": r.get("paymentDate") or r.get("payment"),
-            "agm_date": r.get("agmDate"),
+            "agm_date": r.get("agmDate") or r.get("dateOfAgm") or r.get("agm"),
             "trading_commencement": r.get("tradingCommencement"),
             "trading_suspended": r.get("tradingSuspended"),
             "document_url": document_url(r.get("path")),
@@ -565,13 +565,20 @@ def _announcement(r: dict[str, Any]) -> dict[str, Any]:
 
 # --------------------------------------------------------------------------- announcement search and dividends
 #
-# cse.lk's own announcement search (the "Announcement" tab on a company page) is
-# POST /api/smd with a JSON body, e.g. {"allCompanies": true, "allCategories": false,
-# "categories": ["CASH DIVIDEND"]}. It answers {"Announcement": {"CASH DIVIDEND": [...]}}.
-# Cash dividend rows are structured: votingDivPerShare, nonVotingDivPerShare, xd,
-# recordDate, payment, plus flags such as finalDividend / typeFirstInt.
+# Two cse.lk endpoints, both checked against the live site (Dec 2026):
+# - POST /api/smd (JSON): the announcement search on cse.lk/announcements, e.g.
+#   {"allCompanies": true, "allCategories": false, "categories": ["CASH DIVIDEND"],
+#    "fromDate": "2025-12-25", "toDate": "2026-12-25"}. Answers
+#   {"Announcement": {"CASH DIVIDEND": [...]}, ...}. Without fromDate/toDate it only
+#   returns about the last month. Cash dividend rows carry votingDivPerShare,
+#   nonVotingDivPerShare, xd / recordDate / payment ("dd-mm-yyyy") and type flags
+#   (firstAndFinal, finalDividend, typeFirstInt ...). Symbols are bare tickers ("COMB").
+# - POST /api/getAnnouncementByCompany (form: symbol, fromDate, toDate): the
+#   Announcement tab on a company page. Every category for one company, as
+#   {"reqCompanyAnnouncement": [...]}, dates like "26 Feb 2026".
 
 SMD_TTL = 15 * 60  # announcements change slowly; be gentle with cse.lk
+HISTORY_YEARS = 6  # cse.lk's own company page looks back about this far
 CATEGORIES_TTL = 24 * 60 * 60
 DIVIDEND_CATEGORIES = ["CASH DIVIDEND", "CASH DIVIDEND (DATES TO BE NOTIFIED)"]
 CATEGORY_ALIASES = {
@@ -628,9 +635,23 @@ def _ticker(symbol: Any) -> str:
     return str(symbol or "").strip().upper().split(".")[0]
 
 
-async def _smd(categories: list[str] | None) -> list[dict[str, Any]]:
-    """Run cse.lk's announcement search for all companies, flattened to one list of rows."""
-    body = {"allCompanies": True, "allCategories": not categories, "categories": categories or []}
+def _since(days: int) -> date:
+    """Start date for a look-back of `days` (0 = the full history window)."""
+    return _today() - timedelta(days=days if days > 0 else HISTORY_YEARS * 365)
+
+
+async def _smd(categories: list[str] | None, from_day: date) -> list[dict[str, Any]]:
+    """Run cse.lk's announcement search for all companies, flattened to one list of rows.
+
+    from_day/to-today is the announcement date range; cse.lk needs it, or it only
+    returns the last month or so."""
+    body = {
+        "allCompanies": True,
+        "allCategories": not categories,
+        "categories": categories or [],
+        "fromDate": from_day.isoformat(),
+        "toDate": _today().isoformat(),
+    }
     data = await client.post_json("smd", body, cache_ttl=SMD_TTL)
     groups = data.get("Announcement", data) if isinstance(data, dict) else data
     if isinstance(groups, list):
@@ -641,6 +662,14 @@ async def _smd(categories: list[str] | None) -> list[dict[str, Any]]:
             if isinstance(r, dict):
                 rows.append({"announcementCategory": category, **r})
     return rows
+
+
+async def _company_announcements(symbol: str, from_day: date) -> list[dict[str, Any]]:
+    """Every announcement for one company (the Announcement tab on its cse.lk page)."""
+    ticker = _ticker(symbol)
+    data = await client.post("getAnnouncementByCompany", symbol=normalize_symbol(symbol), fromDate=from_day.isoformat(), toDate=_today().isoformat())
+    rows = data.get("reqCompanyAnnouncement", []) if isinstance(data, dict) else []
+    return [{**r, "symbol": r.get("symbol") or ticker} for r in rows if isinstance(r, dict)]
 
 
 async def _announcement_categories() -> list[str]:
@@ -702,7 +731,7 @@ def _dividend(r: dict[str, Any], today: date) -> dict[str, Any]:
             "symbol": r.get("symbol"),
             "company": _first(r, "company", "name", "companyName"),
             "dps_voting": _num(_float(_first(r, "votingDivPerShare", "votingDividendPerShare"))),
-            "dps_non_voting": _num(_float(_first(r, "nonVotingDivPerShare", "nonVotingDividendPerShare"))),
+            "dps_non_voting": _num(_float(_first(r, "nonVotingDivPerShare", "nonVotingDividendPerShare"))) or None,  # 0 = no non-voting shares
             "type": _dividend_type(r),
             "financial_year": _iso(_first(r, "financialYear", "finYear", "financialYearEnd")),
             "status": status,
@@ -725,9 +754,10 @@ def _float(value: Any) -> float | None:
     return float(m[0]) if m else None
 
 
-async def _dividends() -> list[dict[str, Any]]:
+async def _dividends(from_day: date) -> list[dict[str, Any]]:
+    """Cash dividends announced from from_day to today (one search; cached 15 minutes)."""
     today = _today()
-    rows = [_dividend(r, today) for r in await _smd(DIVIDEND_CATEGORIES)]
+    rows = [_dividend(r, today) for r in await _smd(DIVIDEND_CATEGORIES, from_day)]
     seen: set[tuple] = set()
     unique = []
     for d in rows:  # the same dividend can be announced twice (dates to be notified, then dates)
@@ -758,7 +788,8 @@ async def get_dividends(
 
     Give `symbol` (e.g. "COMB") for one company, or leave it empty for the whole
     market. `days_back` limits how far back to look (by XD or announcement date)."""
-    rows = await _dividends()
+    # Dividends are announced a few weeks before XD, so search a little further back.
+    rows = await _dividends(_since(days_back + 120 if days_back > 0 else 0))
     if symbol.strip():
         wanted = _ticker(symbol)
         rows = [d for d in rows if _ticker(d.get("symbol")) == wanted]
@@ -779,7 +810,7 @@ async def get_dividend_calendar(days_ahead: int = 30) -> dict[str, Any]:
     today = _today()
     end = today + timedelta(days=max(days_ahead, 1))
     events = []
-    for d in await _dividends():
+    for d in await _dividends(today - timedelta(days=180)):
         for field, event in (("xd_date", "xd"), ("payment_date", "payment")):
             day = d.get(field)
             if day and today.isoformat() <= day <= end.isoformat():
@@ -799,7 +830,7 @@ async def get_dividend_summary(symbol: str) -> dict[str, Any]:
     non_voting = sym.endswith(".X0000")
     info = (await _company(sym)).get("reqSymbolInfo") or {}
     price = info.get("lastTradedPrice") or info.get("closingPrice") or info.get("previousClose")
-    history = [d for d in await _dividends() if _ticker(d.get("symbol")) == _ticker(sym)]
+    history = [d for d in await _dividends(_since(0)) if _ticker(d.get("symbol")) == _ticker(sym)]
     history.sort(key=_sort_key, reverse=True)
 
     def dps(d: dict[str, Any]) -> float:
@@ -835,23 +866,29 @@ async def search_announcements(
     query: str = "",
     limit: int = 20,
 ) -> dict[str, Any]:
-    """Search cse.lk's full announcement archive (the same search as the
-    "Announcement" tab on a company page). Use it to track a watchlist or dig
-    into one company's history, e.g. symbols=["COMB", "HNB"], days=7.
+    """Search cse.lk's announcement archive (about 6 years back). Use it to
+    track a watchlist or dig into one company's history, e.g.
+    symbols=["COMB", "HNB"], days=7.
 
     - `symbols`: tickers to keep (empty = all companies)
     - `categories`: loose names matched to cse.lk's categories, e.g. "dividend",
       "rights issue", "agm", "egm", "results", "directors", "dealings by directors",
       "corporate disclosure", "trading halted" (empty = every category)
-    - `days`: only announcements from the last N days (0 = no limit)
+    - `days`: only announcements from the last N days (0 = the full archive; with
+      no `symbols` that is a lot, so keep `days` small for market-wide searches)
     - `query`: extra text filter on company, title or remarks"""
     matched = await _match_categories(categories or [])
-    rows = await _smd(matched)
+    from_day = _since(days)
+    wanted = [s for s in symbols or [] if s.strip()]
+    if wanted:  # one company page per symbol: every category, full history
+        groups = await asyncio.gather(*(_company_announcements(s, from_day) for s in wanted))
+        rows = [r for group in groups for r in group]
+        if matched:
+            rows = [r for r in rows if (r.get("announcementCategory") or "").strip() in {m.strip() for m in matched}]
+    else:
+        rows = await _smd(matched, from_day)
     items = [_announcement(r) for r in rows]
 
-    if symbols:
-        wanted = {_ticker(s) for s in symbols if s.strip()}
-        items = [i for i in items if _ticker(i.get("symbol")) in wanted]
     if days > 0:
         cutoff = _today() - timedelta(days=days)
         items = [i for i in items if (_day(i.get("date")) or date.min) >= cutoff]

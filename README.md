@@ -123,7 +123,7 @@ All tools are **read-only**. They can't place trades or change anything.
 - `src/cse_mcp/server.py`: the MCP tools (one function each, easy to read)
 - `tests/`: offline tests with fake API responses, plus an opt-in live test
 
-Endpoint reference: the community [CSE API documentation](https://gh0sth4cker.github.io/Colombo-Stock-Exchange-CSE-API-Documentation/). The dividend and search tools use cse.lk's own announcement search (`POST /api/smd` with a JSON body, categories from `GET /api/smd/categories`), the same one behind the Announcement tab on a company page.
+Endpoint reference: the community [CSE API documentation](https://gh0sth4cker.github.io/Colombo-Stock-Exchange-CSE-API-Documentation/). The dividend and search tools use the endpoints behind cse.lk's own pages: the announcement search (`POST /api/smd`, a JSON body with categories and a `fromDate`/`toDate` range; categories from `GET /api/smd/categories`) and a company page's Announcement tab (`POST /api/getAnnouncementByCompany` with `symbol`, `fromDate`, `toDate`).
 
 ---
 
