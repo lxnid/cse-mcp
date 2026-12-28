@@ -2,7 +2,7 @@
   "manifest_version": "0.4",
   "name": "cse-mcp",
   "display_name": "CSE Market Data",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Live Colombo Stock Exchange (Sri Lanka) prices, indices, sectors and announcements for Claude.",
   "long_description": "Ask Claude about the Colombo Stock Exchange and get answers built on live data from the public cse.lk API: market status, ASPI and S&P SL20, top movers, any stock's price and history, sector indices, foreign flows, company announcements with PDF links, and a dividend tracker with XD, record and payment dates.\n\nUnofficial and not affiliated with the Colombo Stock Exchange. Market data, not investment advice.",
   "author": {
