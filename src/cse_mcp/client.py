@@ -1,12 +1,14 @@
 """A small async client for the public cse.lk API.
 
-Every endpoint is a POST to https://www.cse.lk/api/<name> with form-encoded
-parameters. This module handles the HTTP side (timeouts, a short cache, error
+Most endpoints are a POST to https://www.cse.lk/api/<name> with form-encoded
+parameters; the announcement search (/api/smd) takes a JSON body and its
+category list is a GET. This module handles the HTTP side (timeouts, a short cache, error
 messages); `server.py` turns the raw JSON into tidy MCP tool results.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from typing import Any
@@ -74,14 +76,27 @@ class CSEClient:
         )
 
     async def post(self, endpoint: str, **params: Any) -> Any:
-        """POST to an endpoint and return parsed JSON (cached briefly)."""
+        """POST form fields to an endpoint and return parsed JSON (cached briefly)."""
         key = (endpoint, tuple(sorted(params.items())))
+        return await self._request(key, None, lambda: self._http.post(endpoint, data=params), endpoint, params)
+
+    async def post_json(self, endpoint: str, body: dict[str, Any], cache_ttl: float | None = None) -> Any:
+        """POST a JSON body (used by the announcement search, /api/smd)."""
+        key = (endpoint, json.dumps(body, sort_keys=True))
+        return await self._request(key, cache_ttl, lambda: self._http.post(endpoint, json=body), endpoint, body)
+
+    async def get(self, endpoint: str, cache_ttl: float | None = None) -> Any:
+        """GET an endpoint (a few cse.lk lookups, like announcement categories, are GET only)."""
+        return await self._request(("GET", endpoint), cache_ttl, lambda: self._http.get(endpoint), endpoint, {})
+
+    async def _request(self, key: tuple, cache_ttl: float | None, send, endpoint: str, params: Any) -> Any:
+        ttl = self.cache_ttl if cache_ttl is None else cache_ttl
         cached = self._cache.get(key)
-        if cached and time.monotonic() - cached[0] < self.cache_ttl:
+        if cached and time.monotonic() - cached[0] < ttl:
             return cached[1]
 
         try:
-            response = await self._http.post(endpoint, data=params)
+            response = await send()
         except httpx.HTTPError as exc:
             raise CSEError(f"Couldn't reach cse.lk ({endpoint}): {exc!r}") from exc
 

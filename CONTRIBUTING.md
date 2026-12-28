@@ -17,6 +17,9 @@ uv run pytest            # must pass before you open a PR
 2. Try it with curl first:
    ```bash
    curl -X POST https://www.cse.lk/api/<endpoint> -d "symbol=JKH.N0000"
+   # the announcement search takes JSON:
+   curl -X POST https://www.cse.lk/api/smd -H "Content-Type: application/json" \
+     -d '{"allCompanies": true, "allCategories": false, "categories": ["CASH DIVIDEND"]}'
    ```
 3. Add a function in `src/cse_mcp/server.py` with `@mcp.tool(annotations=READ_ONLY)`.
    - Write a clear docstring. **The AI reads it** to decide when to call your tool.
