@@ -1,7 +1,7 @@
 {
   "name": "cse-mcp",
   "displayName": "CSE Market Data (unofficial)",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Live Colombo Stock Exchange (Sri Lanka) prices, indices, sectors and announcements, plus a market-analyst skill.",
   "author": {
     "name": "lxnid",

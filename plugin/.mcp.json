@@ -2,7 +2,7 @@
   "mcpServers": {
     "cse": {
       "command": "uvx",
-      "args": ["cse-mcp==0.1.0"]
+      "args": ["cse-mcp==0.2.0"]
     }
   }
 }
